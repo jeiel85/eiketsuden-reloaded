@@ -1274,6 +1274,32 @@ fn check_frame(frame: &IndexedImage, hole: [u32; 4]) -> Result<(), String> {
 /// Where the terrain rules of the pack go.
 pub const TERRAIN_RULES: &str = "rules/terrain.toml";
 
+/// Whether a deploy slot of the original at `p` (cells of `grid`) cannot take an officer: it is
+/// outside the map, or foot units (the first class's move type) cannot enter its terrain.
+///
+/// Why outside counts: the slot's tile comes straight from the scenario's roster bytes, and the
+/// terrain is looked up by `y × width + x`; a slot past the right edge would read a cell of the
+/// next row and one past the bottom would panic, crashing the whole conversion instead of
+/// leaving one slot out.
+fn foot_cannot_deploy(grid: &BattleMap, rules: &maps::MoveRules, p: hero_core::geom::Pos) -> bool {
+    let (w, h) = grid.cells();
+    let (Ok(x), Ok(y)) = (usize::try_from(p.x), usize::try_from(p.y)) else {
+        return true;
+    };
+    if x >= w || y >= h {
+        return true;
+    }
+    let Some(&code) = grid.terrain.get(y * w + x) else {
+        return true;
+    };
+    rules
+        .class_move
+        .first()
+        .and_then(|&m| rules.cost.get(usize::from(m)))
+        .and_then(|costs| costs.get(usize::from(code)))
+        .is_none_or(|&c| c == 255)
+}
+
 /// The pack chain's terrain rules with the original's movement costs and terrain effects
 /// (`MAIN.EXE`, FORMATS §10.4), and the changes as notes. Terrain the original does not have
 /// (the base pack's road) and everything but `cost` and `defense` stay the chain's. The
@@ -3030,19 +3056,12 @@ fn convert_battles(
                 ));
             }
             // Deploy slots on terrain foot units cannot enter (the original has some on rivers
-            // and hills) take no officer: they are left out.
+            // and hills) or outside the map take no officer: they are left out.
             if let (Some(grid), Ok(rules)) = (
                 store.and_then(|s| s.maps.get(&usize::from(map))),
                 &exe.rules,
             ) {
-                let (w, _) = grid.cells();
-                let foot = rules.class_move.first().map(|&m| usize::from(m));
-                let blocked = |p: &hero_core::geom::Pos| {
-                    let code = grid.terrain[p.y as usize * w + p.x as usize];
-                    foot.and_then(|m| rules.cost.get(m))
-                        .and_then(|costs| costs.get(usize::from(code)))
-                        .is_none_or(|&c| c == 255)
-                };
+                let blocked = |p: &hero_core::geom::Pos| foot_cannot_deploy(grid, rules, *p);
                 // A unit of the original on the map from the start stands on some (the base
                 // pack's slots never overlap; the engine keeps later arrivals off taken tiles).
                 let occupied: Vec<hero_core::geom::Pos> = converted
@@ -3062,7 +3081,8 @@ fn convert_battles(
                 }
                 if slots.len() < before {
                     converted.notes.push(format!(
-                        "{} deploy slot(s) on terrain foot units cannot enter or under a unit left out",
+                        "{} deploy slot(s) on terrain foot units cannot enter, outside the map or \
+                         under a unit left out",
                         before - slots.len()
                     ));
                 }
@@ -6157,6 +6177,23 @@ mod tests {
             chips,
             terrain: terrain.concat(),
         }
+    }
+
+    #[test]
+    fn a_deploy_slot_outside_the_map_is_left_out_without_a_panic() {
+        use hero_core::geom::Pos;
+        // 3 × 2 cells: plain everywhere but a river (3, foot units cannot enter) at (1, 0).
+        let m = map(&[&[0, 3, 0], &[0, 0, 0]]);
+        let rules = maps::fixture_move_rules();
+        assert!(!foot_cannot_deploy(&m, &rules, Pos::new(0, 0)));
+        assert!(!foot_cannot_deploy(&m, &rules, Pos::new(2, 1)));
+        assert!(foot_cannot_deploy(&m, &rules, Pos::new(1, 0)));
+        // Past the right edge: `y × width + x` would read (0, 1), a plain cell.
+        assert!(foot_cannot_deploy(&m, &rules, Pos::new(3, 0)));
+        // Past the bottom and far away: the index would be past the grid.
+        assert!(foot_cannot_deploy(&m, &rules, Pos::new(0, 2)));
+        assert!(foot_cannot_deploy(&m, &rules, Pos::new(255, 255)));
+        assert!(foot_cannot_deploy(&m, &rules, Pos::new(-1, 0)));
     }
 
     #[test]
